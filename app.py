@@ -91,7 +91,6 @@ def format_srt_ts(seconds):
 
 
 def find_viral_highlights_llm(segments, top_n, api_base, api_key, model_name):
-    """Uses an LLM to analyze the full transcript for viral hooks, stories, and contrarian takes."""
     from openai import OpenAI
     client = OpenAI(base_url=api_base, api_key=api_key)
 
@@ -171,7 +170,6 @@ Transcript:
 
 
 def score_viral_triggers(text, opening_text):
-    """Scores emotional hooks, questions, numbers, and contrarian triggers."""
     score = 0.0
     low_all = text.lower()
     low_open = opening_text.lower()
@@ -187,7 +185,6 @@ def score_viral_triggers(text, opening_text):
 
 
 def find_highlights_offline(segments, min_dur=35, max_dur=75, top_n=4):
-    """Offline fallback: scores hook triggers in the first 6s + narrative contrast, snapping to sentence ends."""
     candidates = []
     n = len(segments)
     for i in range(n):
@@ -277,14 +274,21 @@ def get_secret(key, default=""):
 
 with st.sidebar:
     st.header("AI Viral Detector (Recommended)")
-    st.caption("Connect OmniRoute or any OpenAI-compatible API so an LLM picks real hooks & payoffs instead of keyword heuristics.")
+    st.caption("Connect OmniRoute or any OpenAI-compatible API so an LLM picks real hooks & payoffs.")
     api_base = st.text_input("OpenAI-Compatible Base URL", value=get_secret("API_BASE"))
     api_key = st.text_input("API Key", type="password", value=get_secret("API_KEY"))
     model_name = st.text_input("Model ID", value=get_secret("MODEL_NAME"))
     st.divider()
-    cookies_file = st.file_uploader("Optional YouTube cookies.txt (leave blank first)", type=["txt"])
+    st.subheader("Cloud Bypass Options")
+    po_token = st.text_input("Optional PO Token (android_vr.gvs+...)", value=get_secret("PO_TOKEN"))
+    cookies_file = st.file_uploader("Optional YouTube cookies.txt", type=["txt"])
 
-url = st.text_input("Video URL", placeholder="https://www.youtube.com/watch?v=...")
+url = st.text_input("YouTube Video URL (used to fetch transcript & auto-download)", placeholder="https://www.youtube.com/watch?v=...")
+uploaded_video = st.file_uploader(
+    "Optional: Upload local MP4/MKV/MOV video (bypasses YouTube 403 cloud IP blocks)",
+    type=["mp4", "mkv", "mov", "webm"]
+)
+
 col1, col2 = st.columns(2)
 with col1:
     top_n = st.slider("Number of clips", min_value=1, max_value=5, value=3)
@@ -300,11 +304,13 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
                 cf.write(cookies_file.getvalue())
             cookie_args = ["--cookies", cookie_path]
 
-        client_args = (
-            ["--extractor-args", "youtube:player_client=mweb,web"]
-            if cookies_file is not None
-            else ["--extractor-args", "youtube:player_client=tv,android_vr,mweb"]
-        )
+        ext_arg = "youtube:player_client=tv,android_vr,mweb"
+        if po_token.strip():
+            tok = po_token.strip()
+            if not tok.startswith("android_vr.gvs+"):
+                tok = f"android_vr.gvs+{tok}"
+            ext_arg += f";po_token={tok}"
+        client_args = ["--extractor-args", ext_arg]
 
         with st.spinner("Fetching subtitles and scanning for viral hooks..."):
             sub_res = subprocess.run(
@@ -326,7 +332,7 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
             )
             vtt_files = glob.glob(os.path.join(tmpdir, "sub*.vtt"))
             if not vtt_files:
-                st.error("No English subtitles found, or the server IP was blocked by YouTube.")
+                st.error("No English subtitles found, or YouTube blocked transcript access.")
                 if sub_res.stderr:
                     st.code(sub_res.stderr[-600:])
                 st.stop()
@@ -349,30 +355,52 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
             st.warning("Could not find highlight blocks between 35–75 seconds.")
             st.stop()
 
-        results = []
         full_video_path = os.path.join(tmpdir, "source.mp4")
 
-        with st.spinner("Downloading source video..."):
-            dl_res = subprocess.run(
-                [
-                    "yt-dlp",
-                    *cookie_args,
-                    *client_args,
-                    "--js-runtimes", "node",
-                    "--ffmpeg-location", FFMPEG_BIN,
-                    "-f", "bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720]/bv*+ba/b",
-                    "--merge-output-format", "mp4",
-                    "-o", full_video_path,
-                    url
-                ],
-                capture_output=True, text=True
-            )
+        if uploaded_video is not None:
+            with open(full_video_path, "wb") as vf:
+                vf.write(uploaded_video.getvalue())
+        else:
+            with st.spinner("Downloading source video..."):
+                dl_res = subprocess.run(
+                    [
+                        "yt-dlp",
+                        *cookie_args,
+                        *client_args,
+                        "--js-runtimes", "node",
+                        "--ffmpeg-location", FFMPEG_BIN,
+                        "-f", "bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720]/bv*+ba/b",
+                        "--merge-output-format", "mp4",
+                        "-o", full_video_path,
+                        url
+                    ],
+                    capture_output=True, text=True
+                )
 
-        if dl_res.returncode != 0 or not os.path.exists(full_video_path):
-            st.error("YouTube blocked the cloud server IP or format extraction failed.")
-            st.code(dl_res.stderr[-800:] if dl_res.stderr else "Unknown yt-dlp error")
-            st.stop()
+            if dl_res.returncode != 0 or not os.path.exists(full_video_path):
+                st.error(
+                    "YouTube blocked the cloud server IP (HTTP 403) during video download. "
+                    "Upload the downloaded `.mp4` file in the uploader above (while keeping the YouTube URL pasted) and click **Find & Cut Best Clips** again!"
+                )
+                with st.expander("Show yt-dlp error log"):
+                    st.code(dl_res.stderr[-800:] if dl_res.stderr else "Unknown yt-dlp error")
+                # Still show the detected viral timestamps & social copy even without the video file
+                for idx, h in enumerate(highlights, 1):
+                    hook, description, hashtags = (
+                        (h["hook"], h["description"], h["hashtags"])
+                        if used_llm and h.get("hook")
+                        else generate_offline_copy(h["text"])
+                    )
+                    st.divider()
+                    st.subheader(f"Clip {idx} ({format_ts(h['start'])} – {format_ts(h['end'])}) — Score: {h.get('score', 8.0)}/10")
+                    if h.get("reason"):
+                        st.info(f"**Why this moment works:** {h['reason']}")
+                    st.markdown(f"**🎣 Best Hook:** {hook}")
+                    st.markdown(f"**📝 Description:**\n{description}")
+                    st.markdown(f"**🏷️ Best Hashtags:** `{hashtags}`")
+                st.stop()
 
+        results = []
         for idx, h in enumerate(highlights, 1):
             start_str, end_str = format_ts(h["start"]), format_ts(h["end"])
             duration_sec = max(1.0, h["end"] - h["start"])
