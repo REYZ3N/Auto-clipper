@@ -11,6 +11,11 @@ import streamlit as st
 
 FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
 
+# Ensure deno is on PATH for yt-dlp JS runtime
+_deno_dir = os.path.join(os.path.expanduser("~"), ".deno", "bin")
+if os.path.isdir(_deno_dir) and _deno_dir not in os.environ.get("PATH", ""):
+    os.environ["PATH"] = _deno_dir + os.pathsep + os.environ.get("PATH", "")
+
 st.set_page_config(page_title="Auto Video Clipper", page_icon="✂️", layout="centered")
 st.title("✂️ Auto Video Clipper + Viral Moment Finder")
 st.write("Paste a YouTube URL to automatically download the video, cut only the viral moments, burn captions, and auto-delete the full source video & temporary files.")
@@ -115,7 +120,7 @@ def download_video_resilient(url, output_path, cookie_args, po_token=""):
         cmd = [
             "yt-dlp",
             *cookie_args,
-            "--js-runtimes", "node",
+            "--js-runtimes", "deno,node",
             "--ffmpeg-location", FFMPEG_BIN,
             "--no-playlist",
             "-f", "bv*[height>=1080]+ba/bv*[height>=720]+ba/bv*+ba/b",
@@ -386,7 +391,7 @@ if st.button("Auto-Download, Cut & Clean Up", type="primary") and url:
                     "yt-dlp",
                     *cookie_args,
                     "--ignore-no-formats-error",
-                    "--js-runtimes", "node",
+                    "--js-runtimes", "deno,node",
                     "--skip-download",
                     "--write-auto-subs",
                     "--write-subs",
