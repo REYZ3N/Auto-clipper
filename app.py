@@ -305,6 +305,8 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
                 [
                     "yt-dlp",
                     *cookie_args,
+                    "--ignore-no-formats-error",
+                    "--extractor-args", "youtube:player_client=tv_embedded,ios,web",
                     "--skip-download",
                     "--write-auto-subs",
                     "--write-subs",
@@ -341,30 +343,52 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
             st.stop()
 
         results = []
+        full_video_path = os.path.join(tmpdir, "source.mp4")
+
+        with st.spinner("Downloading source video..."):
+            dl_res = subprocess.run(
+                [
+                    "yt-dlp",
+                    *cookie_args,
+                    "--ffmpeg-location", FFMPEG_BIN,
+                    "--extractor-args", "youtube:player_client=tv_embedded,ios,mweb",
+                    "-f", "b[ext=mp4][height<=720]/bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4]/b",
+                    "--merge-output-format", "mp4",
+                    "-o", full_video_path,
+                    url
+                ],
+                capture_output=True, text=True
+            )
+
+        if dl_res.returncode != 0 or not os.path.exists(full_video_path):
+            st.error("YouTube blocked the cloud server IP or format extraction failed. Upload a YouTube `cookies.txt` file in the left sidebar and try again.")
+            st.code(dl_res.stderr[-800:] if dl_res.stderr else "Unknown yt-dlp error")
+            st.stop()
+
         for idx, h in enumerate(highlights, 1):
             start_str, end_str = format_ts(h["start"]), format_ts(h["end"])
+            duration_sec = max(1.0, h["end"] - h["start"])
             raw_path = os.path.join(tmpdir, f"raw_{idx}.mp4")
             final_path = os.path.join(tmpdir, f"clip_{idx}.mp4")
             srt_path = os.path.join(tmpdir, f"clip_{idx}.srt")
 
-            with st.spinner(f"Cutting & captioning Clip {idx} ({start_str} – {end_str})..."):
-                dl_res = subprocess.run(
+            with st.spinner(f"Slicing & captioning Clip {idx} ({start_str} – {end_str})..."):
+                cut_res = subprocess.run(
                     [
-                        "yt-dlp",
-                        *cookie_args,
-                        "--ffmpeg-location", FFMPEG_BIN,
-                        "-f", "b[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/b",
-                        "--download-sections", f"*{start_str}-{end_str}",
-                        "--force-keyframes-at-cuts",
-                        "-o", raw_path,
-                        url
+                        FFMPEG_BIN, "-y",
+                        "-ss", str(h["start"]),
+                        "-i", full_video_path,
+                        "-t", str(duration_sec),
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                        "-c:a", "aac",
+                        raw_path
                     ],
                     capture_output=True, text=True
                 )
 
-                if dl_res.returncode != 0 or not os.path.exists(raw_path):
-                    st.error(f"Clip {idx} download failed ({start_str} – {end_str}).")
-                    st.code(dl_res.stderr[-800:] if dl_res.stderr else "Unknown yt-dlp error")
+                if cut_res.returncode != 0 or not os.path.exists(raw_path):
+                    st.error(f"Clip {idx} slicing failed ({start_str} – {end_str}).")
+                    st.code(cut_res.stderr[-600:])
                     continue
 
                 has_srt = build_clip_srt(segments, h["start"], h["end"], srt_path)
