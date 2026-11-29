@@ -6,11 +6,14 @@ import tempfile
 import subprocess
 from collections import Counter
 from datetime import timedelta
+import imageio_ffmpeg
 import streamlit as st
 
+FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
+
 st.set_page_config(page_title="Auto Video Clipper", page_icon="✂️", layout="centered")
-st.title("✂️ Auto Video Clipper + Hooks & Captions")
-st.write("Paste a video URL to extract the best 35–75s clips with burned-in captions, hooks, descriptions, and hashtags.")
+st.title("✂️ Auto Video Clipper + Viral Moment Finder")
+st.write("Paste a video URL to detect high-retention viral moments with burned-in captions, hooks, descriptions, and hashtags.")
 
 STOPWORDS = {
     "the", "and", "that", "have", "for", "not", "with", "you", "this", "but",
@@ -22,6 +25,13 @@ STOPWORDS = {
     "how", "our", "work", "first", "well", "way", "even", "new", "want",
     "because", "any", "these", "give", "most", "really", "very", "yeah", "right"
 }
+
+HOOK_PATTERNS = [
+    r"\b(secret|mistake|truth|lie|wrong|never|always|nobody|everyone|stop|worst|best|crazy|insane|shocking)\b",
+    r"\b(why|how i|how we|here is|here's|the reason|what happens|imagine|listen|wait)\b",
+    r"\b\d+(\.\d+)?(%|k|m|b|x| dollars| years| days| hours| minutes)\b",
+    r"\?"
+]
 
 
 def parse_vtt_to_segments(vtt_path):
@@ -56,35 +66,13 @@ def parse_vtt_to_segments(vtt_path):
     return segments
 
 
-def find_highlights(segments, min_dur=35, max_dur=75, top_n=4):
-    candidates = []
-    n = len(segments)
-    for i in range(n):
-        start = segments[i]["start"]
-        words = []
-        for j in range(i, n):
-            end = segments[j]["end"]
-            words.append(segments[j]["text"])
-            dur = end - start
-            if dur >= min_dur:
-                if dur <= max_dur:
-                    full_text = " ".join(words)
-                    score = len(full_text.split()) / max(dur, 1)
-                    candidates.append({
-                        "start": start, "end": end, "duration": dur,
-                        "text": full_text, "score": score
-                    })
-                break
-
-    candidates.sort(key=lambda x: x["score"], reverse=True)
-    selected = []
-    for cand in candidates:
-        if not any(not (cand["end"] <= s["start"] or cand["start"] >= s["end"]) for s in selected):
-            selected.append(cand)
-        if len(selected) >= top_n:
-            break
-    selected.sort(key=lambda x: x["start"])
-    return selected
+def parse_ts_to_seconds(ts_str):
+    parts = [float(p) for p in str(ts_str).strip().split(":")]
+    if len(parts) == 3:
+        return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    if len(parts) == 2:
+        return parts[0] * 60 + parts[1]
+    return float(parts[0])
 
 
 def format_ts(seconds):
@@ -102,8 +90,154 @@ def format_srt_ts(seconds):
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+def find_viral_highlights_llm(segments, top_n, api_base, api_key, model_name):
+    """Uses an LLM to analyze the full transcript for viral hooks, stories, and contrarian takes."""
+    from openai import OpenAI
+    client = OpenAI(base_url=api_base, api_key=api_key)
+
+    blocks = []
+    buf_start = None
+    buf_words = []
+    for seg in segments:
+        if buf_start is None:
+            buf_start = seg["start"]
+        buf_words.append(seg["text"])
+        if seg["end"] - buf_start >= 10.0:
+            blocks.append(f"[{format_ts(buf_start)}] {' '.join(buf_words)}")
+            buf_start = None
+            buf_words = []
+    if buf_words and buf_start is not None:
+        blocks.append(f"[{format_ts(buf_start)}] {' '.join(buf_words)}")
+
+    compact_transcript = "\n".join(blocks)[:18000]
+
+    prompt = f"""You are an expert short-form viral video editor (TikTok, Reels, YouTube Shorts).
+Analyze this timestamped transcript and pick the top {top_n} highest-retention, standalone viral moments (30 to 75 seconds each).
+
+Prioritize:
+1. Strong opening hook in the first 3 seconds (bold claim, contrarian take, surprising stat, or curiosity gap).
+2. Complete narrative arc (setup + tension + payoff/punchline) so a viewer who hasn't seen the full video gets the point.
+3. Emotional peaks, actionable secrets, or relatable stories.
+
+Avoid: sponsor reads, intros/outros ("like and subscribe"), or mid-thought cuts.
+
+Return ONLY a valid JSON array of {top_n} objects with this exact schema:
+[
+  {{
+    "start": "MM:SS",
+    "end": "MM:SS",
+    "virality_score": 9.2,
+    "reason": "One sentence explaining why this hook and payoff will go viral",
+    "hook": "Punchy 1-line text hook for the post",
+    "description": "Engaging 2-sentence post caption with a call-to-comment",
+    "hashtags": "#tag1 #tag2 #tag3 #tag4 #tag5 #tag6"
+  }}
+]
+
+Transcript:
+{compact_transcript}"""
+
+    resp = client.chat.completions.create(
+        model=model_name,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    raw = resp.choices[0].message.content.strip()
+    raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.MULTILINE).strip()
+    items = json.loads(raw)
+
+    highlights = []
+    for item in items[:top_n]:
+        s_sec = parse_ts_to_seconds(item["start"])
+        e_sec = parse_ts_to_seconds(item["end"])
+        if e_sec <= s_sec:
+            continue
+        clip_text = " ".join(
+            seg["text"] for seg in segments if seg["end"] > s_sec and seg["start"] < e_sec
+        )
+        highlights.append({
+            "start": s_sec,
+            "end": e_sec,
+            "duration": e_sec - s_sec,
+            "text": clip_text or item.get("hook", ""),
+            "score": float(item.get("virality_score", 8.5)),
+            "reason": item.get("reason", "AI-selected high-retention hook and standalone payoff."),
+            "hook": item.get("hook", ""),
+            "description": item.get("description", ""),
+            "hashtags": item.get("hashtags", ""),
+        })
+
+    highlights.sort(key=lambda x: x["start"])
+    return highlights
+
+
+def score_viral_triggers(text, opening_text):
+    """Scores emotional hooks, questions, numbers, and contrarian triggers."""
+    score = 0.0
+    low_all = text.lower()
+    low_open = opening_text.lower()
+
+    for pat in HOOK_PATTERNS:
+        if re.search(pat, low_open):
+            score += 3.5
+        score += len(re.findall(pat, low_all)) * 1.2
+
+    score += text.count("?") * 2.0
+    score += len(re.findall(r"\b(but|however|actually|instead|suddenly|turned out)\b", low_all)) * 1.5
+    return score
+
+
+def find_highlights_offline(segments, min_dur=35, max_dur=75, top_n=4):
+    """Offline fallback: scores hook triggers in the first 6s + narrative contrast, snapping to sentence ends."""
+    candidates = []
+    n = len(segments)
+    for i in range(n):
+        if i > 0 and not re.search(r"[.!?]$", segments[i - 1]["text"].strip()):
+            continue
+
+        start = segments[i]["start"]
+        words = []
+        opening_words = []
+
+        for j in range(i, n):
+            end = segments[j]["end"]
+            seg_text = segments[j]["text"]
+            words.append(seg_text)
+            dur = end - start
+            if dur <= 7.0:
+                opening_words.append(seg_text)
+
+            if dur >= min_dur:
+                if dur <= max_dur:
+                    ends_cleanly = bool(re.search(r"[.!?]$", seg_text.strip()))
+                    full_text = " ".join(words)
+                    open_text = " ".join(opening_words)
+                    trigger_score = score_viral_triggers(full_text, open_text)
+                    pacing_score = min(len(full_text.split()) / max(dur, 1), 3.5)
+                    total_score = trigger_score + pacing_score + (2.0 if ends_cleanly else 0.0)
+
+                    candidates.append({
+                        "start": start,
+                        "end": end,
+                        "duration": dur,
+                        "text": full_text,
+                        "score": round(min(total_score / 2.5, 9.8), 1),
+                        "reason": "High hook-trigger density in the opening seconds with strong contrast/storytelling cues."
+                    })
+                if ends_cleanly or dur >= max_dur:
+                    break
+
+    candidates.sort(key=lambda x: x["score"], reverse=True)
+    selected = []
+    for cand in candidates:
+        if not any(not (cand["end"] <= s["start"] or cand["start"] >= s["end"]) for s in selected):
+            selected.append(cand)
+        if len(selected) >= top_n:
+            break
+    selected.sort(key=lambda x: x["start"])
+    return selected
+
+
 def build_clip_srt(segments, clip_start, clip_end, srt_path):
-    """Creates a relative-timestamp .srt subtitle file for the sliced clip."""
     idx = 1
     with open(srt_path, "w", encoding="utf-8") as f:
         for seg in segments:
@@ -118,30 +252,7 @@ def build_clip_srt(segments, clip_start, clip_end, srt_path):
     return idx > 1
 
 
-def generate_social_copy(transcript_text, api_base="", api_key="", model_name=""):
-    """Generates hook, description, and hashtags via LLM if configured, else offline heuristic."""
-    if api_base and api_key and model_name:
-        try:
-            from openai import OpenAI
-            client = OpenAI(base_url=api_base, api_key=api_key)
-            prompt = (
-                "Write a viral short-form video hook, a 2-sentence engaging description, "
-                "and 8 relevant hashtags for this clip transcript. "
-                'Return ONLY valid JSON: {"hook": "...", "description": "...", "hashtags": "#tag1 #tag2 ..."}\n\n'
-                f"Transcript:\n{transcript_text[:2500]}"
-            )
-            resp = client.chat.completions.create(
-                model=model_name,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            raw = resp.choices[0].message.content.strip()
-            raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.MULTILINE).strip()
-            data = json.loads(raw)
-            return data.get("hook", ""), data.get("description", ""), data.get("hashtags", "")
-        except Exception:
-            pass
-
-    # Zero-cost offline fallback
+def generate_offline_copy(transcript_text):
     sentences = [s.strip() for s in re.split(r"[.!?]+", transcript_text) if len(s.strip().split()) >= 5]
     hook_sentence = max(sentences[:5], key=len) if sentences else transcript_text[:90]
     hook = f"Wait until you hear this: \"{hook_sentence[:110].strip()}...\""
@@ -154,7 +265,6 @@ def generate_social_copy(transcript_text, api_base="", api_key="", model_name=""
     base_tags = ["#clips", "#viral", "#fyp", "#podcastclips", "#mustwatch"]
     topic_tags = [f"#{w}" for w in top_words]
     hashtags = " ".join(dict.fromkeys(topic_tags + base_tags))[:160]
-
     return hook, description, hashtags
 
 
@@ -165,10 +275,9 @@ def get_secret(key, default=""):
         return default
 
 
-# Sidebar optional AI copywriter settings
 with st.sidebar:
-    st.header("Optional AI Copywriter")
-    st.caption("Leave blank to use the built-in zero-token hook & hashtag generator.")
+    st.header("AI Viral Detector (Recommended)")
+    st.caption("Connect OmniRoute or any OpenAI-compatible API so an LLM picks real hooks & payoffs instead of keyword heuristics.")
     api_base = st.text_input("OpenAI-Compatible Base URL", value=get_secret("API_BASE"))
     api_key = st.text_input("API Key", type="password", value=get_secret("API_KEY"))
     model_name = st.text_input("Model ID", value=get_secret("MODEL_NAME"))
@@ -182,7 +291,7 @@ with col2:
 
 if st.button("Find & Cut Best Clips", type="primary") and url:
     with tempfile.TemporaryDirectory() as tmpdir:
-        with st.spinner("Fetching subtitles and finding best moments..."):
+        with st.spinner("Fetching subtitles and scanning for viral hooks..."):
             sub_res = subprocess.run(
                 [
                     "yt-dlp", "--skip-download", "--write-auto-subs", "--write-subs",
@@ -199,7 +308,18 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
                 st.stop()
 
             segments = parse_vtt_to_segments(vtt_files[0])
-            highlights = find_highlights(segments, top_n=top_n)
+            highlights = []
+            used_llm = False
+
+            if api_base and api_key and model_name:
+                try:
+                    highlights = find_viral_highlights_llm(segments, top_n, api_base, api_key, model_name)
+                    used_llm = bool(highlights)
+                except Exception as e:
+                    st.warning(f"LLM viral detector failed ({e}); falling back to offline hook-trigger scorer.")
+
+            if not highlights:
+                highlights = find_highlights_offline(segments, top_n=top_n)
 
         if not highlights:
             st.warning("Could not find highlight blocks between 35–75 seconds.")
@@ -215,7 +335,9 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
             with st.spinner(f"Cutting & captioning Clip {idx} ({start_str} – {end_str})..."):
                 subprocess.run(
                     [
-                        "yt-dlp", "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]",
+                        "yt-dlp",
+                        "--ffmpeg-location", FFMPEG_BIN,
+                        "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]",
                         "--download-sections", f"*{start_str}-{end_str}",
                         "--force-keyframes-at-cuts", "-o", raw_path, url
                     ],
@@ -224,12 +346,11 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
 
                 has_srt = build_clip_srt(segments, h["start"], h["end"], srt_path)
                 if burn_captions and has_srt and os.path.exists(raw_path):
-                    # Burn styled subtitles directly into the MP4
                     escaped_srt = srt_path.replace("\\", "/").replace(":", "\\:")
                     style = "FontName=Arial,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=28"
                     subprocess.run(
                         [
-                            "ffmpeg", "-y", "-i", raw_path,
+                            FFMPEG_BIN, "-y", "-i", raw_path,
                             "-vf", f"subtitles='{escaped_srt}':force_style='{style}'",
                             "-c:a", "copy", final_path
                         ],
@@ -238,9 +359,10 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
                 else:
                     final_path = raw_path
 
-                hook, description, hashtags = generate_social_copy(
-                    h["text"], api_base=api_base, api_key=api_key, model_name=model_name
-                )
+                if used_llm and h.get("hook"):
+                    hook, description, hashtags = h["hook"], h["description"], h["hashtags"]
+                else:
+                    hook, description, hashtags = generate_offline_copy(h["text"])
 
                 if os.path.exists(final_path):
                     with open(final_path, "rb") as f:
@@ -248,6 +370,8 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
                     results.append({
                         "idx": idx,
                         "time": f"{start_str} – {end_str}",
+                        "score": h.get("score", 8.0),
+                        "reason": h.get("reason", ""),
                         "video_bytes": video_bytes,
                         "hook": hook,
                         "description": description,
@@ -257,12 +381,13 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
 
         st.session_state["clips"] = results
 
-# Display generated clips from session_state so downloads don't clear the page
 if st.session_state.get("clips"):
-    st.success(f"Ready! {len(st.session_state['clips'])} clips generated.")
+    st.success(f"Ready! {len(st.session_state['clips'])} viral clips generated.")
     for item in st.session_state["clips"]:
         st.divider()
-        st.subheader(f"Clip {item['idx']} ({item['time']})")
+        st.subheader(f"Clip {item['idx']} ({item['time']}) — Virality Score: {item['score']}/10")
+        if item.get("reason"):
+            st.info(f"**Why this moment works:** {item['reason']}")
         st.video(item["video_bytes"])
 
         st.markdown(f"**🎣 Best Hook:** {item['hook']}")

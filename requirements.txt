@@ -1,3 +1,4 @@
-﻿streamlit
+streamlit
 yt-dlp[default]
 openai
+imageio-ffmpeg
