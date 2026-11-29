@@ -117,7 +117,7 @@ def download_video_resilient(url, output_path, cookie_args, po_token="", max_hei
             "--js-runtimes", "node",
             "--ffmpeg-location", FFMPEG_BIN,
             "--no-playlist",
-            "-f", f"bv*[ext=mp4][height<={max_height}]+ba[ext=m4a]/b[ext=mp4][height<={max_height}]/bv*+ba/b",
+            "-f", f"bv*[height<={max_height}]+ba/b[height<={max_height}]/bv*+ba/b",
             "--merge-output-format", "mp4",
             "-o", output_path,
         ]
@@ -424,6 +424,7 @@ if st.button("Auto-Download, Cut & Clean Up", type="primary") and url:
                         "-ss", str(h["start"]),
                         "-i", full_video_path,
                         "-t", str(duration_sec),
+                        "-vf", f"scale=-2:{max_height}",
                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
                         "-c:a", "aac",
                         raw_path
