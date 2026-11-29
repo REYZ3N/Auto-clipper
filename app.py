@@ -99,7 +99,7 @@ def format_srt_ts(seconds):
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
-def download_video_resilient(url, output_path, cookie_args, po_token=""):
+def download_video_resilient(url, output_path, cookie_args, po_token="", max_height=1080):
     """Tries multiple YouTube client strategies automatically until one succeeds."""
     base_clients = [
         "android_vr,tv",
@@ -117,7 +117,7 @@ def download_video_resilient(url, output_path, cookie_args, po_token=""):
             "--js-runtimes", "node",
             "--ffmpeg-location", FFMPEG_BIN,
             "--no-playlist",
-            "-f", "bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720]/bv*+ba/b",
+            "-f", f"bv*[ext=mp4][height<={max_height}]+ba[ext=m4a]/b[ext=mp4][height<={max_height}]/bv*+ba/b",
             "--merge-output-format", "mp4",
             "-o", output_path,
         ]
@@ -333,10 +333,13 @@ with st.sidebar:
     cookies_file = st.file_uploader("Optional YouTube cookies.txt", type=["txt"])
 
 url = st.text_input("YouTube Video URL", placeholder="https://www.youtube.com/watch?v=...")
-col1, col2 = st.columns(2)
+col1, col2, col3 = st.columns(3)
 with col1:
     top_n = st.slider("Number of clips", min_value=1, max_value=5, value=3)
 with col2:
+    res_choice = st.selectbox("Max Resolution", ["1080p", "720p"], index=0)
+    max_height = 1080 if res_choice == "1080p" else 720
+with col3:
     burn_captions = st.checkbox("Burn captions onto video", value=True)
 
 if st.button("Auto-Download, Cut & Clean Up", type="primary") and url:
@@ -396,7 +399,7 @@ if st.button("Auto-Download, Cut & Clean Up", type="primary") and url:
 
         full_video_path = os.path.join(tmpdir, "source.mp4")
         with st.spinner("2/4 Auto-downloading video from URL..."):
-            ok, err_log = download_video_resilient(url, full_video_path, cookie_args, po_token)
+            ok, err_log = download_video_resilient(url, full_video_path, cookie_args, po_token, max_height=max_height)
 
         safe_remove(cookie_path)  # Immediately wipe temporary cookies file
 
