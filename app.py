@@ -282,7 +282,7 @@ with st.sidebar:
     api_key = st.text_input("API Key", type="password", value=get_secret("API_KEY"))
     model_name = st.text_input("Model ID", value=get_secret("MODEL_NAME"))
     st.divider()
-    cookies_file = st.file_uploader("Optional YouTube cookies.txt", type=["txt"])
+    cookies_file = st.file_uploader("Optional YouTube cookies.txt (leave blank first)", type=["txt"])
 
 url = st.text_input("Video URL", placeholder="https://www.youtube.com/watch?v=...")
 col1, col2 = st.columns(2)
@@ -300,11 +300,18 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
                 cf.write(cookies_file.getvalue())
             cookie_args = ["--cookies", cookie_path]
 
+        client_args = (
+            ["--extractor-args", "youtube:player_client=mweb,web"]
+            if cookies_file is not None
+            else ["--extractor-args", "youtube:player_client=tv,android_vr,mweb"]
+        )
+
         with st.spinner("Fetching subtitles and scanning for viral hooks..."):
             sub_res = subprocess.run(
                 [
                     "yt-dlp",
                     *cookie_args,
+                    *client_args,
                     "--ignore-no-formats-error",
                     "--js-runtimes", "node",
                     "--skip-download",
@@ -350,9 +357,10 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
                 [
                     "yt-dlp",
                     *cookie_args,
+                    *client_args,
                     "--js-runtimes", "node",
                     "--ffmpeg-location", FFMPEG_BIN,
-                    "-f", "b[ext=mp4][height<=720]/bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4]/b",
+                    "-f", "bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720]/bv*+ba/b",
                     "--merge-output-format", "mp4",
                     "-o", full_video_path,
                     url
@@ -361,7 +369,7 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
             )
 
         if dl_res.returncode != 0 or not os.path.exists(full_video_path):
-            st.error("YouTube blocked the cloud server IP or format extraction failed. Upload a YouTube `cookies.txt` file in the left sidebar and try again.")
+            st.error("YouTube blocked the cloud server IP or format extraction failed.")
             st.code(dl_res.stderr[-800:] if dl_res.stderr else "Unknown yt-dlp error")
             st.stop()
 

@@ -2,4 +2,3 @@ streamlit
 yt-dlp[default]
 openai
 imageio-ffmpeg
-bgutil-ytdlp-pot-provider
