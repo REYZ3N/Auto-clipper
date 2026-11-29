@@ -2,6 +2,7 @@ import os
 import re
 import glob
 import json
+import shutil
 import tempfile
 import subprocess
 from collections import Counter
@@ -15,6 +16,35 @@ FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
 _deno_dir = os.path.join(os.path.expanduser("~"), ".deno", "bin")
 if os.path.isdir(_deno_dir) and _deno_dir not in os.environ.get("PATH", ""):
     os.environ["PATH"] = _deno_dir + os.pathsep + os.environ.get("PATH", "")
+
+
+def get_yt_dlp_js_args():
+    """Detects available JS runtimes (deno, node) and returns explicit yt-dlp arguments."""
+    args = []
+    # 1. Deno (primary yt-dlp runtime)
+    deno_path = shutil.which("deno")
+    if not deno_path:
+        local_deno = os.path.join(os.path.expanduser("~"), ".deno", "bin", "deno.exe")
+        if os.path.exists(local_deno):
+            deno_path = local_deno
+    if deno_path:
+        args.extend(["--js-runtimes", f"deno:{deno_path}"])
+
+    # 2. Node.js (fallback runtime)
+    node_path = shutil.which("node")
+    if not node_path:
+        common_nodes = [
+            r"C:\Program Files\nodejs\node.exe",
+            r"C:\Program Files (x86)\nodejs\node.exe",
+        ]
+        for np in common_nodes:
+            if os.path.exists(np):
+                node_path = np
+                break
+    if node_path:
+        args.extend(["--js-runtimes", f"node:{node_path}"])
+
+    return args
 
 st.set_page_config(page_title="Auto Video Clipper", page_icon="✂️", layout="centered")
 st.title("✂️ Auto Video Clipper + Viral Moment Finder")
@@ -107,12 +137,25 @@ def format_srt_ts(seconds):
 def download_video_resilient(url, output_path, cookie_args, po_token=""):
     """Tries multiple YouTube client strategies automatically until one succeeds.
     Always downloads the best quality available (prefers 1080p+)."""
-    base_clients = [
-        "android_vr,tv",
-        "tv,mweb",
-        "mweb,web",
-        "default",
-    ]
+    js_args = get_yt_dlp_js_args()
+
+    # Prioritize default when no po_token is provided (standard yt-dlp JS challenge solver).
+    # Prioritize android_vr only when a dedicated po_token is provided.
+    if po_token.strip():
+        base_clients = [
+            "android_vr,tv",
+            "default",
+            "tv,mweb",
+            "mweb,web",
+        ]
+    else:
+        base_clients = [
+            "default",
+            "mweb,web",
+            "tv,mweb",
+            "android_vr,tv",
+        ]
+
     last_stderr = ""
 
     for client_str in base_clients:
@@ -120,7 +163,7 @@ def download_video_resilient(url, output_path, cookie_args, po_token=""):
         cmd = [
             "yt-dlp",
             *cookie_args,
-            "--js-runtimes", "deno,node",
+            *js_args,
             "--ffmpeg-location", FFMPEG_BIN,
             "--no-playlist",
             "-f", "bv*[height>=1080]+ba/bv*[height>=720]+ba/bv*+ba/b",
@@ -390,8 +433,8 @@ if st.button("Auto-Download, Cut & Clean Up", type="primary") and url:
                 [
                     "yt-dlp",
                     *cookie_args,
+                    *get_yt_dlp_js_args(),
                     "--ignore-no-formats-error",
-                    "--js-runtimes", "deno,node",
                     "--skip-download",
                     "--write-auto-subs",
                     "--write-subs",
@@ -456,7 +499,7 @@ if st.button("Auto-Download, Cut & Clean Up", type="primary") and url:
                         "-ss", str(h["start"]),
                         "-i", full_video_path,
                         "-t", str(duration_sec),
-                        "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1",
+                        "-vf", "scale=-2:1080",
                         "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
                         "-b:a", "192k", "-ar", "48000",
                         "-c:a", "aac",
@@ -472,7 +515,7 @@ if st.button("Auto-Download, Cut & Clean Up", type="primary") and url:
                 has_srt = build_clip_srt(segments, h["start"], h["end"], srt_path)
                 if burn_captions and has_srt:
                     escaped_srt = srt_path.replace("\\", "/").replace(":", "\\:")
-                    style = "FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=28"
+                    style = "FontName=Arial,FontSize=22,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2.5,Shadow=1,Alignment=2,MarginV=36"
                     ff_res = subprocess.run(
                         [
                             FFMPEG_BIN, "-y", "-i", raw_path,
