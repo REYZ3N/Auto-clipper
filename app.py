@@ -118,6 +118,7 @@ def download_video_resilient(url, output_path, cookie_args, po_token="", max_hei
             "--ffmpeg-location", FFMPEG_BIN,
             "--no-playlist",
             "-f", f"bv*[height<={max_height}]+ba/b[height<={max_height}]/bv*+ba/b",
+            "-S", f"res:{max_height},fps,vcodec:h264",
             "--merge-output-format", "mp4",
             "-o", output_path,
         ]
@@ -159,15 +160,15 @@ def find_viral_highlights_llm(segments, top_n, api_base, api_key, model_name):
 
     compact_transcript = "\n".join(blocks)[:18000]
 
-    prompt = f"""You are an expert short-form viral video editor (TikTok, Reels, YouTube Shorts).
-Analyze this timestamped transcript and pick the top {top_n} highest-retention, standalone viral moments (30 to 75 seconds each).
+    prompt = f"""You are an expert YouTube Shorts viral strategist and editor.
+Analyze this timestamped transcript and pick the top {top_n} highest-retention, standalone viral moments (20 to 60 seconds each) engineered to blow up on YouTube Shorts even without heavy editing.
 
 Prioritize:
-1. Strong opening hook in the first 3 seconds (bold claim, contrarian take, surprising stat, or curiosity gap).
-2. Complete narrative arc (setup + tension + payoff/punchline) so a viewer who hasn't seen the full video gets the point.
-3. Emotional peaks, actionable secrets, or relatable stories.
+1. Scroll-stopping 1-2 second opening hook: start directly on a bold claim, contrarian take, shocking stat, high-stakes question, or immediate curiosity gap. NEVER start on filler words ("So", "Yeah", "Um", "Like", "And").
+2. Complete, self-contained narrative arc (hook -> tension/value -> strong payoff/twist) so anyone scrolling Shorts immediately understands and watches to the end.
+3. High rewatchability, emotional spike, or shareable/comment-bait insight.
 
-Avoid: sponsor reads, intros/outros ("like and subscribe"), or mid-thought cuts.
+Avoid: sponsor reads, intros/outros ("like and subscribe"), slow buildups, or mid-thought cuts.
 
 Return ONLY a valid JSON array of {top_n} objects with this exact schema:
 [
@@ -214,7 +215,7 @@ Transcript:
             "hashtags": item.get("hashtags", ""),
         })
 
-    highlights.sort(key=lambda x: x["start"])
+    highlights.sort(key=lambda x: x["score"], reverse=True)
     return highlights
 
 
@@ -425,7 +426,7 @@ if st.button("Auto-Download, Cut & Clean Up", type="primary") and url:
                         "-i", full_video_path,
                         "-t", str(duration_sec),
                         "-vf", f"scale=-2:{max_height}",
-                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
                         "-c:a", "aac",
                         raw_path
                     ],
