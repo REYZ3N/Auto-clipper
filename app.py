@@ -281,6 +281,8 @@ with st.sidebar:
     api_base = st.text_input("OpenAI-Compatible Base URL", value=get_secret("API_BASE"))
     api_key = st.text_input("API Key", type="password", value=get_secret("API_KEY"))
     model_name = st.text_input("Model ID", value=get_secret("MODEL_NAME"))
+    st.divider()
+    cookies_file = st.file_uploader("Optional YouTube cookies.txt", type=["txt"])
 
 url = st.text_input("Video URL", placeholder="https://www.youtube.com/watch?v=...")
 col1, col2 = st.columns(2)
@@ -291,12 +293,25 @@ with col2:
 
 if st.button("Find & Cut Best Clips", type="primary") and url:
     with tempfile.TemporaryDirectory() as tmpdir:
+        cookie_args = []
+        if cookies_file is not None:
+            cookie_path = os.path.join(tmpdir, "cookies.txt")
+            with open(cookie_path, "wb") as cf:
+                cf.write(cookies_file.getvalue())
+            cookie_args = ["--cookies", cookie_path]
+
         with st.spinner("Fetching subtitles and scanning for viral hooks..."):
             sub_res = subprocess.run(
                 [
-                    "yt-dlp", "--skip-download", "--write-auto-subs", "--write-subs",
-                    "--sub-langs", "en.*", "--sub-format", "vtt",
-                    "-o", os.path.join(tmpdir, "sub"), url
+                    "yt-dlp",
+                    *cookie_args,
+                    "--skip-download",
+                    "--write-auto-subs",
+                    "--write-subs",
+                    "--sub-langs", "en.*",
+                    "--sub-format", "vtt",
+                    "-o", os.path.join(tmpdir, "sub"),
+                    url
                 ],
                 capture_output=True, text=True
             )
@@ -333,29 +348,40 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
             srt_path = os.path.join(tmpdir, f"clip_{idx}.srt")
 
             with st.spinner(f"Cutting & captioning Clip {idx} ({start_str} – {end_str})..."):
-                subprocess.run(
+                dl_res = subprocess.run(
                     [
                         "yt-dlp",
+                        *cookie_args,
                         "--ffmpeg-location", FFMPEG_BIN,
-                        "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]",
+                        "-f", "b[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/b",
                         "--download-sections", f"*{start_str}-{end_str}",
-                        "--force-keyframes-at-cuts", "-o", raw_path, url
+                        "--force-keyframes-at-cuts",
+                        "-o", raw_path,
+                        url
                     ],
-                    check=True
+                    capture_output=True, text=True
                 )
 
+                if dl_res.returncode != 0 or not os.path.exists(raw_path):
+                    st.error(f"Clip {idx} download failed ({start_str} – {end_str}).")
+                    st.code(dl_res.stderr[-800:] if dl_res.stderr else "Unknown yt-dlp error")
+                    continue
+
                 has_srt = build_clip_srt(segments, h["start"], h["end"], srt_path)
-                if burn_captions and has_srt and os.path.exists(raw_path):
+                if burn_captions and has_srt:
                     escaped_srt = srt_path.replace("\\", "/").replace(":", "\\:")
-                    style = "FontName=Arial,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=28"
-                    subprocess.run(
+                    style = "FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=28"
+                    ff_res = subprocess.run(
                         [
                             FFMPEG_BIN, "-y", "-i", raw_path,
                             "-vf", f"subtitles='{escaped_srt}':force_style='{style}'",
                             "-c:a", "copy", final_path
                         ],
-                        check=True
+                        capture_output=True, text=True
                     )
+                    if ff_res.returncode != 0 or not os.path.exists(final_path):
+                        st.warning(f"Clip {idx}: Caption burn-in skipped on server; delivering clean video.")
+                        final_path = raw_path
                 else:
                     final_path = raw_path
 
