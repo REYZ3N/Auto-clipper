@@ -306,7 +306,7 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
                     "yt-dlp",
                     *cookie_args,
                     "--ignore-no-formats-error",
-                    "--extractor-args", "youtube:player_client=tv_embedded,ios,web",
+                    "--js-runtimes", "node",
                     "--skip-download",
                     "--write-auto-subs",
                     "--write-subs",
@@ -350,8 +350,8 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
                 [
                     "yt-dlp",
                     *cookie_args,
+                    "--js-runtimes", "node",
                     "--ffmpeg-location", FFMPEG_BIN,
-                    "--extractor-args", "youtube:player_client=tv_embedded,ios,mweb",
                     "-f", "b[ext=mp4][height<=720]/bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4]/b",
                     "--merge-output-format", "mp4",
                     "-o", full_video_path,
