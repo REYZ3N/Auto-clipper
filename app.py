@@ -99,8 +99,9 @@ def format_srt_ts(seconds):
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
-def download_video_resilient(url, output_path, cookie_args, po_token="", max_height=1080):
-    """Tries multiple YouTube client strategies automatically until one succeeds."""
+def download_video_resilient(url, output_path, cookie_args, po_token=""):
+    """Tries multiple YouTube client strategies automatically until one succeeds.
+    Always downloads the best quality available (prefers 1080p+)."""
     base_clients = [
         "android_vr,tv",
         "tv,mweb",
@@ -117,8 +118,8 @@ def download_video_resilient(url, output_path, cookie_args, po_token="", max_hei
             "--js-runtimes", "node",
             "--ffmpeg-location", FFMPEG_BIN,
             "--no-playlist",
-            "-f", f"bv*[height<={max_height}]+ba/b[height<={max_height}]/bv*+ba/b",
-            "-S", f"res:{max_height},fps,vcodec:h264",
+            "-f", "bv*[height>=1080]+ba/bv*[height>=720]+ba/bv*+ba/b",
+            "-S", "res:1080,fps,vcodec:h264",
             "--merge-output-format", "mp4",
             "-o", output_path,
         ]
@@ -160,15 +161,24 @@ def find_viral_highlights_llm(segments, top_n, api_base, api_key, model_name):
 
     compact_transcript = "\n".join(blocks)[:18000]
 
-    prompt = f"""You are an expert YouTube Shorts viral strategist and editor.
-Analyze this timestamped transcript and pick the top {top_n} highest-retention, standalone viral moments (20 to 60 seconds each) engineered to blow up on YouTube Shorts even without heavy editing.
+    prompt = f"""You are the #1 YouTube Shorts viral strategist. You have helped creators get millions of views by picking the perfect clip moments and writing scroll-stopping copy.
 
-Prioritize:
-1. Scroll-stopping 1-2 second opening hook: start directly on a bold claim, contrarian take, shocking stat, high-stakes question, or immediate curiosity gap. NEVER start on filler words ("So", "Yeah", "Um", "Like", "And").
-2. Complete, self-contained narrative arc (hook -> tension/value -> strong payoff/twist) so anyone scrolling Shorts immediately understands and watches to the end.
-3. High rewatchability, emotional spike, or shareable/comment-bait insight.
+Analyze this timestamped transcript and pick the top {top_n} highest-retention, standalone viral moments (20 to 60 seconds each) that will BLOW UP on YouTube Shorts even without any editing.
 
-Avoid: sponsor reads, intros/outros ("like and subscribe"), slow buildups, or mid-thought cuts.
+=== CLIP SELECTION RULES ===
+1. SCROLL-STOPPING HOOK (first 1-2 seconds): Must open with a bold claim, shocking revelation, contrarian take, jaw-dropping stat, intense emotion, or an irresistible curiosity gap. NEVER start on filler ("So", "Yeah", "Um", "Like", "And", "Okay").
+2. COMPLETE STORY ARC: Each clip must be fully self-contained — hook → tension/buildup → satisfying payoff/punchline/twist. A random viewer must "get it" without seeing the full video.
+3. REWATCHABILITY: Prioritize moments that make viewers replay, share, save, or immediately comment.
+4. EMOTIONAL SPIKES: Funny, shocking, inspiring, controversial, or deeply relatable moments rank highest.
+
+HARD AVOID: sponsor segments, intros/outros ("like and subscribe", "what's up guys"), slow buildups, mid-thought cuts, or anything that needs context from outside the clip.
+
+=== COPY WRITING RULES ===
+For each clip, write copy that maximizes impressions and engagement:
+
+- "hook": A punchy, provocative 1-liner that makes someone stop scrolling. Use curiosity gaps, power words, or hot-take framing. Examples: "Nobody talks about this...", "This changes everything about X", "The truth they don't want you to know".
+- "description": A 4-6 sentence engaging caption. Start with an attention-grabbing opener that expands on the hook. Add context about why this matters. Include a strong opinion or insight. End with a compelling call-to-comment question that sparks debate (e.g., "Do you agree or am I crazy?", "What would you do in this situation?"). Use line breaks for readability.
+- "hashtags": 8-10 strategic hashtags mixing high-volume discovery tags (#shorts #viral #fyp) with niche topic-specific tags relevant to the content. Include trending format tags when applicable (#storytime #motivation #mindblown #facts).
 
 Return ONLY a valid JSON array of {top_n} objects with this exact schema:
 [
@@ -176,10 +186,10 @@ Return ONLY a valid JSON array of {top_n} objects with this exact schema:
     "start": "MM:SS",
     "end": "MM:SS",
     "virality_score": 9.2,
-    "reason": "One sentence explaining why this hook and payoff will go viral",
-    "hook": "Punchy 1-line text hook for the post",
-    "description": "Engaging 2-sentence post caption with a call-to-comment",
-    "hashtags": "#tag1 #tag2 #tag3 #tag4 #tag5 #tag6"
+    "reason": "2-3 sentences explaining exactly why this hook grabs attention, why the payoff lands, and what emotional trigger will drive shares and comments",
+    "hook": "Punchy scroll-stopping 1-line text hook",
+    "description": "4-6 sentence engaging caption with line breaks and a call-to-comment ending",
+    "hashtags": "#tag1 #tag2 #tag3 #tag4 #tag5 #tag6 #tag7 #tag8"
   }}
 ]
 
@@ -301,17 +311,36 @@ def build_clip_srt(segments, clip_start, clip_end, srt_path):
 
 def generate_offline_copy(transcript_text):
     sentences = [s.strip() for s in re.split(r"[.!?]+", transcript_text) if len(s.strip().split()) >= 5]
-    hook_sentence = max(sentences[:5], key=len) if sentences else transcript_text[:90]
-    hook = f"Wait until you hear this: \"{hook_sentence[:110].strip()}...\""
 
-    summary_body = ". ".join(sentences[:2]) if len(sentences) >= 2 else transcript_text[:220]
-    description = f"{summary_body.strip()}.\n\nWhat do you think about this take? Drop your thoughts below 👇"
+    # Pick the most interesting sentence from the opening for the hook
+    hook_candidates = sentences[:5] if sentences else [transcript_text[:90]]
+    # Prefer sentences with questions, numbers, or strong words
+    best_hook = max(hook_candidates, key=lambda s: (
+        s.count("?") * 3 +
+        len(re.findall(r"\d+", s)) * 2 +
+        len(re.findall(r"\b(never|always|secret|truth|nobody|everyone|shocking|insane|crazy|wrong|actually|changed)\b", s.lower())) * 2 +
+        len(s)
+    ))
+    hook = f'"{best_hook[:120].strip()}..." — this will change how you think about it 🤯'
+
+    # Build a richer 4-5 sentence description
+    desc_parts = []
+    if len(sentences) >= 1:
+        desc_parts.append(f"🔥 {sentences[0].strip()}.")
+    if len(sentences) >= 2:
+        desc_parts.append(f"\n\n{sentences[1].strip()}.")
+    if len(sentences) >= 3:
+        desc_parts.append(f" {sentences[2].strip()}.")
+    if len(sentences) >= 4:
+        desc_parts.append(f"\n\n💡 {sentences[3].strip()}.")
+    desc_parts.append("\n\n👇 What's your take on this? Drop your honest thoughts below — I want to hear both sides!")
+    description = "".join(desc_parts)
 
     words = re.findall(r"\b[a-zA-Z]{4,}\b", transcript_text.lower())
     top_words = [w for w, _ in Counter(w for w in words if w not in STOPWORDS).most_common(5)]
-    base_tags = ["#clips", "#viral", "#fyp", "#podcastclips", "#mustwatch"]
+    base_tags = ["#shorts", "#viral", "#fyp", "#podcastclips", "#mustwatch", "#mindblown", "#trending", "#facts"]
     topic_tags = [f"#{w}" for w in top_words]
-    hashtags = " ".join(dict.fromkeys(topic_tags + base_tags))[:160]
+    hashtags = " ".join(dict.fromkeys(topic_tags + base_tags))[:200]
     return hook, description, hashtags
 
 
@@ -334,13 +363,10 @@ with st.sidebar:
     cookies_file = st.file_uploader("Optional YouTube cookies.txt", type=["txt"])
 
 url = st.text_input("YouTube Video URL", placeholder="https://www.youtube.com/watch?v=...")
-col1, col2, col3 = st.columns(3)
+col1, col2 = st.columns(2)
 with col1:
     top_n = st.slider("Number of clips", min_value=1, max_value=5, value=3)
 with col2:
-    res_choice = st.selectbox("Max Resolution", ["1080p", "720p"], index=0)
-    max_height = 1080 if res_choice == "1080p" else 720
-with col3:
     burn_captions = st.checkbox("Burn captions onto video", value=True)
 
 if st.button("Auto-Download, Cut & Clean Up", type="primary") and url:
@@ -400,7 +426,7 @@ if st.button("Auto-Download, Cut & Clean Up", type="primary") and url:
 
         full_video_path = os.path.join(tmpdir, "source.mp4")
         with st.spinner("2/4 Auto-downloading video from URL..."):
-            ok, err_log = download_video_resilient(url, full_video_path, cookie_args, po_token, max_height=max_height)
+            ok, err_log = download_video_resilient(url, full_video_path, cookie_args, po_token)
 
         safe_remove(cookie_path)  # Immediately wipe temporary cookies file
 
@@ -425,8 +451,9 @@ if st.button("Auto-Download, Cut & Clean Up", type="primary") and url:
                         "-ss", str(h["start"]),
                         "-i", full_video_path,
                         "-t", str(duration_sec),
-                        "-vf", f"scale=-2:{max_height}",
+                        "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1",
                         "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+                        "-b:a", "192k", "-ar", "48000",
                         "-c:a", "aac",
                         raw_path
                     ],
@@ -495,9 +522,10 @@ if st.session_state.get("clips"):
             st.info(f"**Why this moment works:** {item['reason']}")
         st.video(item["video_bytes"])
 
-        st.markdown(f"**🎣 Best Hook:** {item['hook']}")
-        st.markdown(f"**📝 Description:**\n{item['description']}")
-        st.markdown(f"**🏷️ Best Hashtags:** `{item['hashtags']}`")
+        st.markdown(f"**🎣 Hook:**\n> {item['hook']}")
+        st.markdown(f"**📝 Description / Caption:**")
+        st.markdown(item['description'])
+        st.markdown(f"**🏷️ Hashtags:**\n\n`{item['hashtags']}`")
 
         full_post_copy = f"{item['hook']}\n\n{item['description']}\n\n{item['hashtags']}"
         with st.expander("📋 Copy Full Post Text & Transcript"):
