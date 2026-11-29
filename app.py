@@ -13,7 +13,7 @@ FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
 
 st.set_page_config(page_title="Auto Video Clipper", page_icon="✂️", layout="centered")
 st.title("✂️ Auto Video Clipper + Viral Moment Finder")
-st.write("Paste a video URL to detect high-retention viral moments with burned-in captions, hooks, descriptions, and hashtags.")
+st.write("Paste a YouTube URL to automatically download the video, cut only the viral moments, burn captions, and auto-delete the full source video & temporary files.")
 
 STOPWORDS = {
     "the", "and", "that", "have", "for", "not", "with", "you", "this", "but",
@@ -32,6 +32,15 @@ HOOK_PATTERNS = [
     r"\b\d+(\.\d+)?(%|k|m|b|x| dollars| years| days| hours| minutes)\b",
     r"\?"
 ]
+
+
+def safe_remove(path):
+    """Deletes a file immediately if it exists."""
+    try:
+        if path and os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
 
 
 def parse_vtt_to_segments(vtt_path):
@@ -88,6 +97,46 @@ def format_srt_ts(seconds):
     h, rem = divmod(total, 3600)
     m, s = divmod(rem, 60)
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def download_video_resilient(url, output_path, cookie_args, po_token=""):
+    """Tries multiple YouTube client strategies automatically until one succeeds."""
+    base_clients = [
+        "android_vr,tv",
+        "tv,mweb",
+        "mweb,web",
+        "default",
+    ]
+    last_stderr = ""
+
+    for client_str in base_clients:
+        safe_remove(output_path)
+        cmd = [
+            "yt-dlp",
+            *cookie_args,
+            "--js-runtimes", "node",
+            "--ffmpeg-location", FFMPEG_BIN,
+            "--no-playlist",
+            "-f", "bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720]/bv*+ba/b",
+            "--merge-output-format", "mp4",
+            "-o", output_path,
+        ]
+        if client_str != "default":
+            ext_arg = f"youtube:player_client={client_str}"
+            if po_token.strip():
+                tok = po_token.strip()
+                if not tok.startswith("android_vr.gvs+"):
+                    tok = f"android_vr.gvs+{tok}"
+                ext_arg += f";po_token={tok}"
+            cmd.extend(["--extractor-args", ext_arg])
+
+        cmd.append(url)
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
+            return True, ""
+        last_stderr = res.stderr or ""
+
+    return False, last_stderr
 
 
 def find_viral_highlights_llm(segments, top_n, api_base, api_key, model_name):
@@ -279,45 +328,33 @@ with st.sidebar:
     api_key = st.text_input("API Key", type="password", value=get_secret("API_KEY"))
     model_name = st.text_input("Model ID", value=get_secret("MODEL_NAME"))
     st.divider()
-    st.subheader("Cloud Bypass Options")
-    po_token = st.text_input("Optional PO Token (android_vr.gvs+...)", value=get_secret("PO_TOKEN"))
+    st.subheader("YouTube Auth (Only if Cloud IP Blocked)")
+    po_token = st.text_input("Optional PO Token", value=get_secret("PO_TOKEN"))
     cookies_file = st.file_uploader("Optional YouTube cookies.txt", type=["txt"])
 
-url = st.text_input("YouTube Video URL (used to fetch transcript & auto-download)", placeholder="https://www.youtube.com/watch?v=...")
-uploaded_video = st.file_uploader(
-    "Optional: Upload local MP4/MKV/MOV video (bypasses YouTube 403 cloud IP blocks)",
-    type=["mp4", "mkv", "mov", "webm"]
-)
-
+url = st.text_input("YouTube Video URL", placeholder="https://www.youtube.com/watch?v=...")
 col1, col2 = st.columns(2)
 with col1:
     top_n = st.slider("Number of clips", min_value=1, max_value=5, value=3)
 with col2:
     burn_captions = st.checkbox("Burn captions onto video", value=True)
 
-if st.button("Find & Cut Best Clips", type="primary") and url:
+if st.button("Auto-Download, Cut & Clean Up", type="primary") and url:
+    # Everything runs inside TemporaryDirectory so all temp files are auto-wiped on exit
     with tempfile.TemporaryDirectory() as tmpdir:
         cookie_args = []
+        cookie_path = None
         if cookies_file is not None:
             cookie_path = os.path.join(tmpdir, "cookies.txt")
             with open(cookie_path, "wb") as cf:
                 cf.write(cookies_file.getvalue())
             cookie_args = ["--cookies", cookie_path]
 
-        ext_arg = "youtube:player_client=tv,android_vr,mweb"
-        if po_token.strip():
-            tok = po_token.strip()
-            if not tok.startswith("android_vr.gvs+"):
-                tok = f"android_vr.gvs+{tok}"
-            ext_arg += f";po_token={tok}"
-        client_args = ["--extractor-args", ext_arg]
-
-        with st.spinner("Fetching subtitles and scanning for viral hooks..."):
+        with st.spinner("1/4 Fetching transcript and detecting viral moments..."):
             sub_res = subprocess.run(
                 [
                     "yt-dlp",
                     *cookie_args,
-                    *client_args,
                     "--ignore-no-formats-error",
                     "--js-runtimes", "node",
                     "--skip-download",
@@ -338,9 +375,11 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
                 st.stop()
 
             segments = parse_vtt_to_segments(vtt_files[0])
+            for vf in vtt_files:
+                safe_remove(vf)  # Delete raw subtitle files immediately after parsing
+
             highlights = []
             used_llm = False
-
             if api_base and api_key and model_name:
                 try:
                     highlights = find_viral_highlights_llm(segments, top_n, api_base, api_key, model_name)
@@ -356,49 +395,16 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
             st.stop()
 
         full_video_path = os.path.join(tmpdir, "source.mp4")
+        with st.spinner("2/4 Auto-downloading video from URL..."):
+            ok, err_log = download_video_resilient(url, full_video_path, cookie_args, po_token)
 
-        if uploaded_video is not None:
-            with open(full_video_path, "wb") as vf:
-                vf.write(uploaded_video.getvalue())
-        else:
-            with st.spinner("Downloading source video..."):
-                dl_res = subprocess.run(
-                    [
-                        "yt-dlp",
-                        *cookie_args,
-                        *client_args,
-                        "--js-runtimes", "node",
-                        "--ffmpeg-location", FFMPEG_BIN,
-                        "-f", "bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720]/bv*+ba/b",
-                        "--merge-output-format", "mp4",
-                        "-o", full_video_path,
-                        url
-                    ],
-                    capture_output=True, text=True
-                )
+        safe_remove(cookie_path)  # Immediately wipe temporary cookies file
 
-            if dl_res.returncode != 0 or not os.path.exists(full_video_path):
-                st.error(
-                    "YouTube blocked the cloud server IP (HTTP 403) during video download. "
-                    "Upload the downloaded `.mp4` file in the uploader above (while keeping the YouTube URL pasted) and click **Find & Cut Best Clips** again!"
-                )
-                with st.expander("Show yt-dlp error log"):
-                    st.code(dl_res.stderr[-800:] if dl_res.stderr else "Unknown yt-dlp error")
-                # Still show the detected viral timestamps & social copy even without the video file
-                for idx, h in enumerate(highlights, 1):
-                    hook, description, hashtags = (
-                        (h["hook"], h["description"], h["hashtags"])
-                        if used_llm and h.get("hook")
-                        else generate_offline_copy(h["text"])
-                    )
-                    st.divider()
-                    st.subheader(f"Clip {idx} ({format_ts(h['start'])} – {format_ts(h['end'])}) — Score: {h.get('score', 8.0)}/10")
-                    if h.get("reason"):
-                        st.info(f"**Why this moment works:** {h['reason']}")
-                    st.markdown(f"**🎣 Best Hook:** {hook}")
-                    st.markdown(f"**📝 Description:**\n{description}")
-                    st.markdown(f"**🏷️ Best Hashtags:** `{hashtags}`")
-                st.stop()
+        if not ok:
+            st.error("YouTube blocked the server IP (HTTP 403) during video download. Add a valid `cookies.txt` or PO Token in the sidebar, or run locally via `streamlit run app.py`.")
+            with st.expander("Show yt-dlp error log"):
+                st.code(err_log[-800:] if err_log else "Unknown download error")
+            st.stop()
 
         results = []
         for idx, h in enumerate(highlights, 1):
@@ -408,7 +414,7 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
             final_path = os.path.join(tmpdir, f"clip_{idx}.mp4")
             srt_path = os.path.join(tmpdir, f"clip_{idx}.srt")
 
-            with st.spinner(f"Slicing & captioning Clip {idx} ({start_str} – {end_str})..."):
+            with st.spinner(f"3/4 Slicing & captioning viral clip {idx}/{len(highlights)} ({start_str} – {end_str})..."):
                 cut_res = subprocess.run(
                     [
                         FFMPEG_BIN, "-y",
@@ -423,8 +429,7 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
                 )
 
                 if cut_res.returncode != 0 or not os.path.exists(raw_path):
-                    st.error(f"Clip {idx} slicing failed ({start_str} – {end_str}).")
-                    st.code(cut_res.stderr[-600:])
+                    safe_remove(raw_path)
                     continue
 
                 has_srt = build_clip_srt(segments, h["start"], h["end"], srt_path)
@@ -439,11 +444,14 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
                         ],
                         capture_output=True, text=True
                     )
-                    if ff_res.returncode != 0 or not os.path.exists(final_path):
-                        st.warning(f"Clip {idx}: Caption burn-in skipped on server; delivering clean video.")
+                    if ff_res.returncode == 0 and os.path.exists(final_path):
+                        safe_remove(raw_path)  # Auto-delete uncaptioned intermediate clip
+                    else:
                         final_path = raw_path
                 else:
                     final_path = raw_path
+
+                safe_remove(srt_path)  # Auto-delete temporary SRT file
 
                 if used_llm and h.get("hook"):
                     hook, description, hashtags = h["hook"], h["description"], h["hashtags"]
@@ -453,6 +461,8 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
                 if os.path.exists(final_path):
                     with open(final_path, "rb") as f:
                         video_bytes = f.read()
+                    safe_remove(final_path)  # Auto-delete clip from disk once loaded for download
+
                     results.append({
                         "idx": idx,
                         "time": f"{start_str} – {end_str}",
@@ -465,10 +475,14 @@ if st.button("Find & Cut Best Clips", type="primary") and url:
                         "transcript": h["text"],
                     })
 
+        # 4/4 Immediately delete the full downloaded source video (unwanted full file)
+        with st.spinner("4/4 Auto-deleting full source video and temporary files..."):
+            safe_remove(full_video_path)
+
         st.session_state["clips"] = results
 
 if st.session_state.get("clips"):
-    st.success(f"Ready! {len(st.session_state['clips'])} viral clips generated.")
+    st.success(f"Done! {len(st.session_state['clips'])} viral clips ready — full source video and temporary files were automatically deleted.")
     for item in st.session_state["clips"]:
         st.divider()
         st.subheader(f"Clip {item['idx']} ({item['time']}) — Virality Score: {item['score']}/10")
